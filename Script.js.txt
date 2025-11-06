@@ -1,0 +1,247 @@
+/* script.js - WealthBridge demo
+ * - MetaMask only (safe), demo fallback if not installed
+ * - Investment simulation: 400% profit (final = 5x) over 7 days
+ * - Deposit/withdraw/support requests saved to localStorage for admin demo
+ */
+
+(function(){
+  'use strict';
+
+  // localStorage keys (demo)
+  const LS_INVESTORS = 'wb_demo_investors';
+  const LS_DEPOSITS = 'wb_demo_deposits';
+  const LS_WITHDRAWALS = 'wb_demo_withdrawals';
+  const LS_SUPPORT = 'wb_demo_support';
+
+  // helper $
+  const $ = id => document.getElementById(id);
+
+  // DOM refs (may be null if missing)
+  const connectMetaBtn = $('connectMeta');
+  const walletInfo = $('walletInfo');
+  const noWalletNode = $('no-wallet');
+
+  const showFormBtn = $('showForm');
+  const investmentForm = $('investmentForm');
+  const submitInvestment = $('submitInvestment');
+  const cancelForm = $('cancelForm');
+
+  const dashboard = $('dashboard');
+  const backBtn = $('backBtn');
+
+  const dashName = $('dashName');
+  const dashWallet = $('dashWallet');
+  const dashType = $('dashType');
+  const dashAmount = $('dashAmount');
+  const liveCounterEl = $('liveCounter');
+  const profitPercentEl = $('profitPercent');
+  const timeRemainingEl = $('timeRemaining');
+  const dashStatusEl = $('dashStatus');
+
+  const depositBtn = $('depositBtn');
+  const withdrawBtn = $('withdrawBtn');
+
+  const depositModal = $('depositModal');
+  const startDeposit = $('startDeposit');
+  const depositMsg = $('depositMsg');
+
+  const withdrawModal = $('withdrawModal');
+  const submitWithdraw = $('submitWithdraw');
+  const withdrawMsg = $('withdrawMsg');
+
+  const supportBtn = $('supportBtn');
+  const supportSection = $('supportSection');
+  const sendSupport = $('sendSupport');
+  const supportStatus = $('supportStatus');
+
+  // state
+  let userWallet = null;
+  let walletType = null;
+  let simInterval = null;
+  let sim = null;
+
+  // --- utilities for localStorage ---
+  function read(key){ try{ return JSON.parse(localStorage.getItem(key) || '[]'); }catch(e){ return []; } }
+  function write(key, val){ localStorage.setItem(key, JSON.stringify(val)); }
+  function push(key, item){ const arr = read(key); arr.unshift(item); write(key, arr); }
+
+  function shortAddr(a){ return a ? a.slice(0,6) + '...' + a.slice(-4) : ''; }
+
+  // --- MetaMask connect (real if present) ---
+  async function connectHandler(){
+    if (typeof window.ethereum !== 'undefined') {
+      try {
+        await window.ethereum.request({ method: 'eth_requestAccounts' });
+        // try using ethers to get signer if present, else raw
+        try {
+          if (window.ethers) {
+            const provider = new window.ethers.providers.Web3Provider(window.ethereum);
+            const signer = provider.getSigner();
+            userWallet = await signer.getAddress();
+          } else {
+            const accts = await window.ethereum.request({ method: 'eth_accounts' });
+            userWallet = accts && accts[0];
+          }
+        } catch(e){
+          // fallback
+          const accts = await window.ethereum.request({ method: 'eth_accounts' });
+          userWallet = accts && accts[0];
+        }
+        walletType = 'MetaMask';
+        walletInfo.textContent = `${walletType} connected: ${shortAddr(userWallet)}`;
+        noWalletNode && noWalletNode.classList.add('hidden');
+        // save a simple user record for admin demo
+        push(LS_INVESTORS, { id:'i-'+Date.now(), name:'', wallet:userWallet, type:'', amount:0, status:'connected', created:Date.now() });
+      } catch(err){
+        console.error('MetaMask connect rejected', err);
+        walletInfo.textContent = 'Connection rejected';
+      }
+    } else {
+      // demo fallback
+      const demo = '0xDEMO' + Math.random().toString(16).slice(2,10).toUpperCase();
+      userWallet = demo;
+      walletType = 'Demo';
+      walletInfo.textContent = `Demo wallet: ${shortAddr(userWallet)}`;
+      noWalletNode && noWalletNode.classList.remove('hidden');
+      push(LS_INVESTORS, { id:'i-'+Date.now(), name:'Demo user', wallet:userWallet, type:'', amount:0, status:'demo', created:Date.now() });
+    }
+  }
+
+  if (connectMetaBtn) connectMetaBtn.addEventListener('click', connectHandler);
+
+  // --- UI toggles ---
+  if (showFormBtn && investmentForm) showFormBtn.addEventListener('click', ()=>investmentForm.classList.toggle('hidden'));
+  if (cancelForm && investmentForm) cancelForm.addEventListener('click', ()=>investmentForm.classList.add('hidden'));
+
+  // --- Investment submission ---
+  if (submitInvestment) submitInvestment.addEventListener('click', ()=>{
+    const name = $('userName') ? $('userName').value.trim() : '';
+    const type = $('investmentType') ? $('investmentType').value : '';
+    const amount = $('amount') ? parseFloat($('amount').value) : NaN;
+
+    if (!userWallet) return alert('Please connect your wallet (real or demo) before investing.');
+    if (!name) return alert('Enter your name');
+    if (!type) return alert('Select investment type');
+    if (!amount || amount <= 0) return alert('Enter a valid amount');
+
+    // add investor record (persist)
+    const investor = {
+      id: 'i-' + Date.now(),
+      name,
+      wallet: userWallet,
+      type,
+      amount,
+      status: 'active',
+      created: Date.now()
+    };
+    push(LS_INVESTORS, investor);
+
+    // also treat as deposit for demo admin visibility
+    push(LS_DEPOSITS, { id:'d-'+Date.now(), wallet:userWallet, amount, method:'demo', status:'pending', when:Date.now() });
+
+    // populate dashboard
+    dashName && (dashName.textContent = name);
+    dashWallet && (dashWallet.textContent = shortAddr(userWallet));
+    dashType && (dashType.textContent = type);
+    dashAmount && (dashAmount.textContent = amount.toFixed(2));
+
+    investmentForm && investmentForm.classList.add('hidden');
+    dashboard && dashboard.classList.remove('hidden');
+
+    // start simulation: 400% profit -> final = 5x over 7 days
+    startSimulation(amount, 5, 7 * 24 * 60 * 60);
+  });
+
+  // --- Simulation: linear per-second demo to 5x over duration (seconds) ---
+  function startSimulation(amount, multiplier, durationSec){
+    stopSimulation();
+    sim = {
+      amount,
+      target: amount * multiplier,
+      duration: durationSec,
+      start: Date.now()
+    };
+    if (liveCounterEl) liveCounterEl.textContent = amount.toFixed(2);
+    if (profitPercentEl) profitPercentEl.textContent = '+0%';
+    if (timeRemainingEl) timeRemainingEl.textContent = formatTime(sim.duration);
+    if (dashStatusEl) dashStatusEl.textContent = 'Active';
+
+    simInterval = setInterval(()=>{
+      const elapsed = Math.floor((Date.now() - sim.start)/1000);
+      if (elapsed >= sim.duration){
+        if (liveCounterEl) liveCounterEl.textContent = sim.target.toFixed(2);
+        if (profitPercentEl) profitPercentEl.textContent = `+${(((sim.target - sim.amount)/sim.amount)*100).toFixed(2)}%`;
+        if (timeRemainingEl) timeRemainingEl.textContent = 'Completed';
+        if (dashStatusEl) dashStatusEl.textContent = 'Completed';
+        stopSimulation();
+        return;
+      }
+      const progress = elapsed / sim.duration;
+      const value = sim.amount + (sim.target - sim.amount) * progress;
+      const profitPct = ((value - sim.amount)/sim.amount)*100;
+      liveCounterEl && (liveCounterEl.textContent = value.toFixed(2));
+      profitPercentEl && (profitPercentEl.textContent = `+${profitPct.toFixed(2)}%`);
+      timeRemainingEl && (timeRemainingEl.textContent = formatTime(sim.duration - elapsed));
+    }, 1000);
+  }
+  function stopSimulation(){ if (simInterval) clearInterval(simInterval); simInterval = null; sim = null; }
+  function formatTime(seconds){
+    const d = Math.floor(seconds/86400);
+    const h = Math.floor((seconds%86400)/3600);
+    const m = Math.floor((seconds%3600)/60);
+    return `${d}d ${h}h ${m}m`;
+  }
+
+  if (backBtn) backBtn.addEventListener('click', ()=>{
+    dashboard && dashboard.classList.add('hidden');
+    stopSimulation();
+  });
+
+  // --- Deposit modal handling (demo) ---
+  if (depositBtn) depositBtn.addEventListener('click', ()=> depositModal && depositModal.classList.remove('hidden'));
+  if (withdrawBtn) withdrawBtn.addEventListener('click', ()=> withdrawModal && withdrawModal.classList.remove('hidden'));
+
+  document.querySelectorAll('[data-close]').forEach(btn=>{
+    btn.addEventListener('click', e=>{
+      const t = e.currentTarget.dataset.close;
+      if (t==='deposit') depositModal && depositModal.classList.add('hidden');
+      if (t==='withdraw') withdrawModal && withdrawModal.classList.add('hidden');
+    });
+  });
+
+  if (startDeposit) startDeposit.addEventListener('click', ()=>{
+    const amt = $('depositAmount') ? parseFloat($('depositAmount').value) : NaN;
+    const method = $('depositMethod') ? $('depositMethod').value : 'demo';
+    if (!amt || amt <= 0){ depositMsg && (depositMsg.textContent='Enter a valid amount'); return; }
+    push(LS_DEPOSITS, { id:'d-'+Date.now(), wallet:userWallet||'demo', amount:amt, method, status:'pending', when:Date.now() });
+    depositMsg && (depositMsg.textContent = 'Deposit saved (demo).');
+  });
+
+  // --- Withdraw handling (demo) ---
+  if (submitWithdraw) submitWithdraw.addEventListener('click', ()=>{
+    const to = $('withdrawWallet') ? $('withdrawWallet').value.trim() : '';
+    const amt = $('withdrawAmount') ? parseFloat($('withdrawAmount').value) : NaN;
+    if (!userWallet){ withdrawMsg && (withdrawMsg.textContent='Connect wallet first'); return; }
+    if (!to || !amt || amt<=0){ withdrawMsg && (withdrawMsg.textContent='Enter valid address and amount'); return; }
+    push(LS_WITHDRAWALS, { id:'w-'+Date.now(), requester:userWallet, to, amount:amt, status:'pending', when:Date.now() });
+    withdrawMsg && (withdrawMsg.textContent='Withdrawal request saved (demo).');
+    setTimeout(()=> withdrawModal && withdrawModal.classList.add('hidden'), 800);
+  });
+
+  // --- Support (demo) ---
+  if (supportBtn && supportSection) supportBtn.addEventListener('click', ()=> supportSection.classList.toggle('hidden'));
+  if (sendSupport) sendSupport.addEventListener('click', ()=>{
+    const name = $('supportName') ? $('supportName').value.trim() : '';
+    const email = $('supportEmail') ? $('supportEmail').value.trim() : '';
+    const msg = $('supportMsg') ? $('supportMsg').value.trim() : '';
+    if (!name || !email || !msg){ supportStatus && (supportStatus.textContent='Please fill all fields'); return; }
+    push(LS_SUPPORT, { id:'s-'+Date.now(), name, email, wallet:userWallet||'demo', message:msg, when:Date.now() });
+    supportStatus && (supportStatus.textContent='Message saved (demo).');
+    $('supportName') && ($('supportName').value='');
+    $('supportEmail') && ($('supportEmail').value='');
+    $('supportMsg') && ($('supportMsg').value='');
+  });
+
+  // helpful console
+  console.log('WealthBridge demo script loaded — MetaMask connect available (if installed).');
+})();
